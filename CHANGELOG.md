@@ -6,13 +6,15 @@ Changelog
 
 - Passwordless authentication: set only `AZURE_STORAGE_ACCOUNT` and azure-batch-load authenticates with
 `DefaultAzureCredential` (`az login` locally, managed identity on Azure).
+- `Download`, `Upload` and `Utils` accept a `credential` to choose the identity yourself (`method="single"` only).
 - `method="batch"` runs the Azure CLI with `--account-name` and `--auth-mode login` in passwordless mode.
-- Download links are user delegation SAS URLs in passwordless mode, valid for at most 7 days.
+- Download links are user delegation SAS URLs in passwordless mode, valid for at most 7 days. The signing key is
+renewed every hour, so objects that live longer than one run keep creating valid links.
 - `expiry_download_links` has to be a positive number of days; it is checked when download links are created.
 - `method="batch"` raises a `RuntimeError` when the Azure CLI command fails, instead of continuing silently.
 - Connection strings are parsed per segment, so `AccountKey` can be the last segment. A connection string without
 `AccountName` or `AccountKey` raises a clear `ValueError`.
-- Connection string and account key keep working and take precedence when set.
+- Connection string and account key keep working and take precedence when set, unless a `credential` is given.
 - New dependency: `azure-identity`.
 
 

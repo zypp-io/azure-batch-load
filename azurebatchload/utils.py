@@ -14,11 +14,13 @@ class Utils(Base):
         extended_info=False,
         create_download_links=False,
         expiry_download_links=7,
+        credential=None,
     ):
         super(Utils, self).__init__(
             destination=container,
             folder=name_starts_with,
             expiry_download_links=expiry_download_links,
+            credential=credential,
         )
 
         self.container = container

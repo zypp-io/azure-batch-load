@@ -28,12 +28,14 @@ class Checks:
 
         return connection_string
 
-    def _check_connection_credentials(self):
+    def _check_connection_credentials(self, credential=None):
         """
         If connection string is given as env variable return it,
         else the connection string is generated from storage key and name.
         If only the storage account name is given, no connection string is returned
         and DefaultAzureCredential is used (passwordless).
+        If a credential object is given, only the storage account name is read:
+        a connection string or key in the environment is ignored.
 
         If none of the above are given, raise.
 
@@ -45,7 +47,11 @@ class Checks:
         account_name = os.environ.get("AZURE_STORAGE_ACCOUNT", None)
         account_key = os.environ.get("AZURE_STORAGE_KEY", None)
 
-        if connection_string:
+        if credential:
+            if not account_name:
+                raise ValueError("AZURE_STORAGE_ACCOUNT has to be set as env variable when a credential is given.")
+            return None, account_name, None
+        elif connection_string:
             account_name, account_key = self._parse_connection_string(connection_string)
             return os.environ.get("AZURE_STORAGE_CONNECTION_STRING"), account_name, account_key
         elif all([account_name, account_key]):

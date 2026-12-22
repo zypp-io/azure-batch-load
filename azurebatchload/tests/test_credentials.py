@@ -1,8 +1,9 @@
 import subprocess
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from azure.identity import DefaultAzureCredential
+from azure.identity import AzureCliCredential, DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient, ContainerClient, UserDelegationKey
 
 from azurebatchload.checks import Checks
@@ -84,6 +85,62 @@ def test_blob_service_client_reused_within_a_run(monkeypatch):
     base = Base(destination="container", folder=None)
 
     assert base._get_blob_service_client() is base._get_blob_service_client()
+
+
+def test_given_credential_is_used(monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    credential = AzureCliCredential()
+
+    client = Base(destination="container", folder=None, credential=credential)._get_blob_service_client()
+
+    assert client.credential is credential
+
+
+def test_given_credential_wins_over_connection_string_and_key(monkeypatch, delegation_key_requests):
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", CONNECTION_STRING)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "other")
+    monkeypatch.setenv("AZURE_STORAGE_KEY", ACCOUNT_KEY)
+    credential = AzureCliCredential()
+    base = Base(destination="container", folder=None, credential=credential)
+
+    client = base._get_blob_service_client()
+
+    assert client.credential is credential
+    assert client.url == "https://other.blob.core.windows.net/"
+    assert "skoid=oid" in base.create_blob_link(None, "a.pdf")
+
+
+def test_given_credential_needs_account_name(monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", CONNECTION_STRING)
+
+    with pytest.raises(ValueError, match="AZURE_STORAGE_ACCOUNT"):
+        Base(destination="container", folder=None, credential=AzureCliCredential())
+
+
+def test_download_upload_and_utils_accept_credential(monkeypatch, tmp_path):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    credential = AzureCliCredential()
+
+    runs = (
+        Download(destination=str(tmp_path), source="container", method="single", credential=credential),
+        Upload(destination="container", source=str(tmp_path), method="single", credential=credential),
+        Utils(container="container", credential=credential),
+    )
+
+    assert all(run._get_blob_service_client().credential is credential for run in runs)
+
+
+def test_given_credential_rejected_for_batch(monkeypatch, tmp_path):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    monkeypatch.setattr(Checks, "_check_azure_cli_installed", staticmethod(lambda: True))
+    commands = stub_cli(monkeypatch)
+    credential = AzureCliCredential()
+
+    with pytest.raises(ValueError, match="method='single'"):
+        Download(destination=str(tmp_path), source="container", method="batch", credential=credential)
+    with pytest.raises(ValueError, match="method='single'"):
+        Upload(destination="container", source=str(tmp_path), method="batch", credential=credential).upload()
+    assert commands == []
 
 
 def test_utils_works_without_connection_string(monkeypatch):
@@ -205,6 +262,64 @@ def test_user_delegation_key_requested_once_per_run(monkeypatch, delegation_key_
     assert len(delegation_key_requests) == 1
 
 
+def set_now(monkeypatch, now):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("azurebatchload.core.datetime", FrozenDatetime)
+
+
+def link_expiry(link):
+    expiry = parse_qs(urlsplit(link).query)["se"][0]
+    return datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def test_links_from_a_long_lived_object_get_their_full_validity(monkeypatch, delegation_key_requests):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    base = Base(destination="container", folder=None, expiry_download_links=7)
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    set_now(monkeypatch, created)
+    base.create_blob_link(None, "a.pdf")
+
+    for days in (3, 10):
+        now = created + timedelta(days=days)
+        set_now(monkeypatch, now)
+        assert link_expiry(base.create_blob_link(None, "b.pdf")) == now + timedelta(days=7) - timedelta(minutes=5)
+
+    assert len(delegation_key_requests) == 3
+
+
+def test_link_never_outlives_its_user_delegation_key(monkeypatch, delegation_key_requests):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    base = Base(destination="container", folder=None, expiry_download_links=7)
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    set_now(monkeypatch, created)
+    base.create_blob_link(None, "a.pdf")
+    set_now(monkeypatch, created + timedelta(minutes=59))
+
+    link = base.create_blob_link(None, "b.pdf")
+
+    assert len(delegation_key_requests) == 1
+    assert link_expiry(link) == delegation_key_requests[0][1]
+
+
+def test_short_links_keep_their_validity_when_the_key_is_reused(monkeypatch, delegation_key_requests):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    base = Base(destination="container", folder=None, expiry_download_links=1)
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    set_now(monkeypatch, created)
+    base.create_blob_link(None, "a.pdf")
+    now = created + timedelta(minutes=59)
+    set_now(monkeypatch, now)
+
+    link = base.create_blob_link(None, "b.pdf")
+
+    assert len(delegation_key_requests) == 1
+    assert link_expiry(link) == now + timedelta(days=1)
+
+
 def test_user_delegation_key_valid_at_most_seven_days(monkeypatch, delegation_key_requests):
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
 
@@ -254,6 +369,23 @@ def test_upload_with_links_rejects_long_expiry_before_uploading(monkeypatch, tmp
     with pytest.raises(ValueError, match="7 days"):
         upload.upload()
     assert uploads == []
+
+
+def test_batch_upload_ignores_link_expiry(monkeypatch, tmp_path):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "acct")
+    monkeypatch.setattr(Checks, "_check_azure_cli_installed", staticmethod(lambda: True))
+    upload = Upload(
+        destination="container",
+        source=str(tmp_path),
+        method="batch",
+        create_download_links=True,
+        expiry_download_links=30,
+    )
+    commands = stub_cli(monkeypatch)
+
+    upload.upload()
+
+    assert len(commands) == 1
 
 
 def test_negative_expiry_rejected_when_passwordless(monkeypatch, delegation_key_requests):
