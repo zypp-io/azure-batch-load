@@ -17,6 +17,7 @@ class Upload(Base):
         list_files=None,
         create_download_links=False,
         expiry_download_links=7,
+        credential=None,
     ):
         super(Upload, self).__init__(
             destination=destination,
@@ -26,6 +27,7 @@ class Upload(Base):
             method=method,
             list_files=list_files,
             expiry_download_links=expiry_download_links,
+            credential=credential,
         )
         self.blob_folder = folder
         self.overwrite = overwrite
@@ -86,8 +88,8 @@ class Upload(Base):
 
     def upload(self):
         self.checks()
-        if self.create_download_links:
-            # fail before uploading anything, not after the first file
+        if self.create_download_links and self.method == "single":
+            # only single creates links; fail before uploading anything, not after the first file
             self._check_link_expiry()
 
         logging.info(f"Uploading to container {self.destination} with method = '{self.method}'.")

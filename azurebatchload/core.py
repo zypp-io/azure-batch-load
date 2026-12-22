@@ -10,6 +10,8 @@ from azurebatchload.checks import Checks
 # Stay a few minutes inside that window to tolerate clock skew.
 MAX_USER_DELEGATION_DAYS = 7
 CLOCK_SKEW_MARGIN = timedelta(minutes=5)
+# Request a new user delegation key after this time, so long-lived objects keep creating valid links.
+USER_DELEGATION_KEY_REUSE = timedelta(hours=1)
 
 
 class Base(Checks):
@@ -22,6 +24,7 @@ class Base(Checks):
         method="batch",
         list_files=None,
         expiry_download_links=7,
+        credential=None,
     ):
         super().__init__(directory=folder)
 
@@ -34,13 +37,16 @@ class Base(Checks):
         else:
             self.method = method
         self.list_files = list_files
-        credentials = self._check_connection_credentials()
+        self.credential = credential
+        credentials = self._check_connection_credentials(credential)
         self.connection_string = credentials[0]
         self.account_name = credentials[1]
         self.account_key = credentials[2]
         self.expiry_download_links = expiry_download_links
         self._blob_service_client = None
         self._user_delegation_key = None
+        self._user_delegation_key_expiry = None
+        self._user_delegation_key_renew_at = None
 
     def checks(self):
         allowed_methods = ("batch", "single")
@@ -49,6 +55,9 @@ class Base(Checks):
 
         if self.list_files and self.method == "batch":
             raise ValueError("list_files is only allowed with method='single'.")
+
+        if self.credential and self.method == "batch":
+            raise ValueError("credential is only allowed with method='single', the Azure CLI uses its own login.")
 
         if self.list_files and not isinstance(self.list_files, list):
             raise ValueError(f"Argument list_files was set, but is not of type list, but type {type(self.list_files)}")
@@ -59,10 +68,10 @@ class Base(Checks):
             if self.connection_string:
                 self._blob_service_client = BlobServiceClient.from_connection_string(self.connection_string)
             else:
-                # passwordless: az login locally, managed identity on Azure
+                # passwordless: the given credential, else az login locally and managed identity on Azure
                 self._blob_service_client = BlobServiceClient(
                     account_url=f"https://{self.account_name}.blob.core.windows.net",
-                    credential=DefaultAzureCredential(),
+                    credential=self.credential or DefaultAzureCredential(),
                 )
 
         return self._blob_service_client
@@ -109,23 +118,27 @@ class Base(Checks):
 
     def _get_user_delegation_key(self):
         """
-        Fetch one user delegation key per run and reuse it for every download link.
+        Fetch a user delegation key and reuse it for every download link created in the next hour.
+
+        A link stops working when its key expires, so a link never gets a later expiry than its key.
 
         Returns
         -------
-        user delegation key, expiry of the key (and of the links signed with it)
+        user delegation key, expiry for a link created now
         """
-        if self._user_delegation_key is None:
-            now = datetime.now(timezone.utc)
-            start = now - CLOCK_SKEW_MARGIN
-            expiry = min(
-                now + timedelta(days=self.expiry_download_links),
-                start + timedelta(days=MAX_USER_DELEGATION_DAYS),
-            )
-            key = self._get_blob_service_client().get_user_delegation_key(key_start_time=start, key_expiry_time=expiry)
-            self._user_delegation_key = key, expiry
+        now = datetime.now(timezone.utc)
+        link_expiry = now + timedelta(days=self.expiry_download_links)
 
-        return self._user_delegation_key
+        if self._user_delegation_key is None or now >= self._user_delegation_key_renew_at:
+            start = now - CLOCK_SKEW_MARGIN
+            key_expiry = min(link_expiry + USER_DELEGATION_KEY_REUSE, start + timedelta(days=MAX_USER_DELEGATION_DAYS))
+            self._user_delegation_key = self._get_blob_service_client().get_user_delegation_key(
+                key_start_time=start, key_expiry_time=key_expiry
+            )
+            self._user_delegation_key_expiry = key_expiry
+            self._user_delegation_key_renew_at = now + USER_DELEGATION_KEY_REUSE
+
+        return self._user_delegation_key, min(link_expiry, self._user_delegation_key_expiry)
 
     def create_blob_link(self, blob_folder, blob_name) -> str:
         self._check_link_expiry()

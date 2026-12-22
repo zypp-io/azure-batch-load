@@ -67,10 +67,34 @@ Subscription Owner or Contributor does not include data access. New role assignm
 
 Download links (`create_download_links=True`) are user delegation SAS URLs, valid for at most 7 days (`expiry_download_links`).
 
+### Use your own credential
+
+`DefaultAzureCredential` tries environment variables first. If `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and
+`AZURE_TENANT_ID` are set for something else, it signs in as that service principal. Pass a `credential` to choose the
+identity yourself, for example a specific managed identity:
+
+```python
+from azure.identity import ManagedIdentityCredential
+from azurebatchload import Download
+
+Download(
+   destination='../pdfs',
+   source='blobcontainername',
+   method='single',
+   credential=ManagedIdentityCredential(client_id='<client-id>')
+).download()
+```
+
+`Download`, `Upload` and `Utils` accept any credential from
+[`azure-identity`](https://learn.microsoft.com/python/api/overview/azure/identity-readme), also one for a storage account
+in another tenant. `AZURE_STORAGE_ACCOUNT` has to be set. A connection string or key in the environment is ignored.
+Downloads and uploads need `method="single"`, because the Azure CLI uses its own login.
+
 ## Connection string or account key (legacy)
 
 Set `AZURE_STORAGE_CONNECTION_STRING`, or `AZURE_STORAGE_ACCOUNT` together with `AZURE_STORAGE_KEY`.
-A connection string or key takes precedence over passwordless authentication when both are set.
+A connection string or key takes precedence over passwordless authentication when both are set,
+unless you pass a `credential`.
 
 # Usage
 
